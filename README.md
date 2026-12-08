@@ -459,6 +459,22 @@ new Bree({
 
 ## Cancellation, Retries, Stalled Jobs, and Graceful Reloading
 
+Use `await bree.reload(jobs)` to replace the complete job list during a hot reload.  The payload uses the same definition format as the constructor.  Bree validates and builds a new snapshot before replacing `bree.config.jobs`; it shallow-copies each job definition, so the caller's array and objects are not mutated and the same definitions can be reused by another Bree instance.  If the scheduler already owns timers for the reloaded names, `reload` clears and rebuilds those timers from the new snapshot.  A failed validation leaves the active list and timers unchanged, and errors identify the offending field and received value.
+
+```js
+const nextJobs = [
+  {
+    name: 'daily-report',
+    path: path.join(__dirname, 'jobs', 'daily-report.js'),
+    cron: '0 0 2 * * *'
+  }
+];
+
+await bree.reload(nextJobs);
+```
+
+The 600-job reload load check is available with `npm run bench:reload`; it prints timing, object-isolation, and memory-probe gates and writes `artifacts/reload-load-report.json`.
+
 We recommend that you listen for "cancel" event in your worker paths.  Doing so will allow you to handle graceful cancellation of jobs.  For example, you could use [p-cancelable][]
 
 Here's a quick example of how to do that (e.g. `./jobs/some-worker.js`):

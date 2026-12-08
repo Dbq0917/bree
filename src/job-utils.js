@@ -23,6 +23,47 @@ const isSchedule = (value) => {
 };
 
 /**
+ * Resolves the seconds flag with job-level configuration taking precedence
+ * over the instance-level default.
+ *
+ * @param {any} job
+ * @param {object} config
+ * @returns {boolean}
+ */
+const resolveHasSeconds = (job, config) => {
+  if (job && typeof job === 'object' && typeof job.hasSeconds === 'boolean') {
+    return job.hasSeconds;
+  }
+
+  return Boolean(config && config.hasSeconds);
+};
+
+/**
+ * Formats a configuration value for a precise validation error.
+ *
+ * @param {any} value
+ * @returns {string}
+ */
+const formatConfigValue = (value) => {
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'function') {
+    return `[Function${value.name ? `: ${value.name}` : ''}]`;
+  }
+
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  return String(value);
+};
+
+/**
  * Extracts job name from job definition
  *
  * @param {string | Object | Function} job definition
@@ -30,7 +71,7 @@ const isSchedule = (value) => {
  */
 const getName = (job) => {
   if (isSANB(job)) return job;
-  if (typeof job === 'object' && isSANB(job.name)) return job.name;
+  if (job && typeof job === 'object' && isSANB(job.name)) return job.name;
   if (typeof job === 'function' && isSANB(job.name)) return job.name;
 };
 
@@ -135,5 +176,7 @@ module.exports = {
   getName,
   isSANB,
   isSchedule,
-  parseValue
+  parseValue,
+  resolveHasSeconds,
+  formatConfigValue
 };

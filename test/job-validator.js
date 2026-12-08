@@ -44,7 +44,10 @@ test('throws for non-unique job name', async (t) => {
       }
     )
   );
-  t.regex(err.message, /Job #1 has a duplicate job name of exists/);
+  t.regex(
+    err.message,
+    /Job #1 has a duplicate job name for field "name"="exists"/
+  );
 });
 
 test('constructs default cronValidate configuration', (t) => {
@@ -78,7 +81,7 @@ test("prefers job's cronValidate configuration with validateCron", (t) => {
 
   const expected = [
     new Error(
-      'Test prefix had an invalid cron pattern: Option preset custom does not exist.'
+      'Test prefix had an invalid cron pattern for field "cron"=undefined with hasSeconds=false: Option preset custom does not exist.'
     )
   ];
 
@@ -344,13 +347,16 @@ test('throws for invalid cron expression', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" had an invalid cron pattern: Expected 5 values, but got 6. (Input cron: \'* * * * * *\')'
+    'Job #1 named "basic" had an invalid cron pattern for field "cron"="* * * * * *" with hasSeconds=false: Expected 5 values, but got 6. (Input cron: \'* * * * * *\')'
   );
 });
 
-test('throws if no no name exists', async (t) => {
+test('throws if no name exists', async (t) => {
   const err = await t.throwsAsync(jobValidator({}, 0, ['exists'], baseConfig));
-  t.is(err.message, 'Job #1 is missing a name');
+  t.is(
+    err.message,
+    'Job #1 is missing a name for field "name" (received undefined)'
+  );
 });
 
 test('throws if both interval and cron are used', async (t) => {
@@ -364,7 +370,7 @@ test('throws if both interval and cron are used', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" cannot have both interval and cron configuration'
+    'Job #1 named "basic" cannot have both interval and cron configuration: field "cron"="* * * * *" and field "interval"=60; use only one schedule source'
   );
 });
 
@@ -377,7 +383,10 @@ test('throws if both timeout and date are used', async (t) => {
       baseConfig
     )
   );
-  t.is(err.message, 'Job #1 named "basic" cannot have both timeout and date');
+  t.is(
+    err.message,
+    'Job #1 named "basic" cannot have both timeout and date configuration: field "timeout"=60 and field "date"="2020-12-29T16:00:00.000Z"; use only one timing source'
+  );
 });
 
 test('throws if date is not a Date object', async (t) => {
@@ -389,14 +398,20 @@ test('throws if date is not a Date object', async (t) => {
       baseConfig
     )
   );
-  t.is(err.message, 'Job #1 named "basic" had an invalid Date of 12/23/2020');
+  t.is(
+    err.message,
+    'Job #1 named "basic" had an invalid Date for field "date"="12/23/2020" (expected a Date instance)'
+  );
 });
 
 test('throws if timeout is invalid', async (t) => {
   const err = await t.throwsAsync(
     jobValidator({ name: 'basic', timeout: -1 }, 0, ['exists'], baseConfig)
   );
-  t.regex(err.message, /Job #1 named "basic" had an invalid timeout of -1; */);
+  t.regex(
+    err.message,
+    /Job #1 named "basic" had an invalid timeout of -1 for field "timeout";/
+  );
 });
 
 test('throws if interval is invalid', async (t) => {
@@ -405,7 +420,7 @@ test('throws if interval is invalid', async (t) => {
   );
   t.regex(
     err.message,
-    /Job #1 named "basic" had an invalid interval of undefined; */
+    /Job #1 named "basic" had an invalid interval of -1 for field "interval";/
   );
 });
 
@@ -420,7 +435,7 @@ test('throws if hasSeconds is not a boolean', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" had hasSeconds value of test (it must be a Boolean)'
+    'Job #1 named "basic" had hasSeconds value of "test" for field "hasSeconds" (it must be a Boolean)'
   );
 });
 
@@ -435,7 +450,7 @@ test('throws if cronValidate is not an Object', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" had cronValidate value set, but it must be an Object'
+    'Job #1 named "basic" had an invalid cronValidate value for field "cronValidate"="test"; it must be an Object'
   );
 });
 
@@ -450,7 +465,7 @@ test('throws if closeWorkerAfterMs is invalid', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" had an invalid closeWorkersAfterMs value of undefined (it must be a finite number > 0)'
+    'Job #1 named "basic" had an invalid closeWorkerAfterMs value for field "closeWorkerAfterMs"=-1 (it must be a finite number > 0)'
   );
 });
 
@@ -495,7 +510,7 @@ test('throws if job.timezone is invalid or unsupported', async (t) => {
   );
   t.is(
     err.message,
-    'Job #1 named "basic" had an invalid or unsupported timezone specified: bogus'
+    'Job #1 named "basic" had an invalid or unsupported timezone for field "timezone"="bogus"'
   );
 });
 

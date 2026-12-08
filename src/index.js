@@ -19,7 +19,8 @@ const {
   getName,
   getHumanToMs,
   parseValue,
-  getJobNames
+  getJobNames,
+  formatConfigValue
 } = require('./job-utils');
 const buildJob = require('./job-builder');
 const validateJob = require('./job-validator');
@@ -124,6 +125,17 @@ class Bree extends EventEmitter {
       new Date().toLocaleString('ia', { timeZone: this.config.timezone });
     }
 
+    if (
+      this.config.hasSeconds !== undefined &&
+      typeof this.config.hasSeconds !== 'boolean'
+    ) {
+      throw new TypeError(
+        `Invalid "hasSeconds" configuration value ${formatConfigValue(
+          this.config.hasSeconds
+        )} for field "hasSeconds"; it must be a Boolean`
+      );
+    }
+
     //
     // if `hasSeconds` is `true` then ensure that
     // `cronValidate` object has `override` object with `useSeconds` set to `true`
@@ -171,6 +183,7 @@ class Bree extends EventEmitter {
     this.workers = new Map();
     this.timeouts = new Map();
     this.intervals = new Map();
+    this.cronScheduleCache = new Map();
 
     this.isSchedule = isSchedule;
     this.getWorkerMetadata = this.getWorkerMetadata.bind(this);
@@ -179,6 +192,7 @@ class Bree extends EventEmitter {
     this.stop = this.stop.bind(this);
     this.add = this.add.bind(this);
     this.remove = this.remove.bind(this);
+    this.reload = this.reload.bind(this);
     this.removeSafeTimer = this.removeSafeTimer.bind(this);
     this.handleJobCompletion = this.handleJobCompletion.bind(this);
 
@@ -212,11 +226,29 @@ class Bree extends EventEmitter {
     }
 
     // Validate timeout
-    this.config.timeout = this.parseValue(this.config.timeout);
+    try {
+      this.config.timeout = this.parseValue(this.config.timeout);
+    } catch (err) {
+      throw new Error(
+        `Invalid "timeout" configuration value ${formatConfigValue(
+          this.config.timeout
+        )} for field "timeout": ${err.message}`
+      );
+    }
+
     debug('timeout', this.config.timeout);
 
     // Validate interval
-    this.config.interval = this.parseValue(this.config.interval);
+    try {
+      this.config.interval = this.parseValue(this.config.interval);
+    } catch (err) {
+      throw new Error(
+        `Invalid "interval" configuration value ${formatConfigValue(
+          this.config.interval
+        )} for field "interval": ${err.message}`
+      );
+    }
+
     debug('interval', this.config.interval);
 
     //
@@ -264,52 +296,110 @@ class Bree extends EventEmitter {
     }
 
     //
-    // validate jobs
+    // validate and normalize jobs atomically
     //
     if (!Array.isArray(this.config.jobs)) {
       throw new TypeError('Jobs must be an Array');
     }
 
-    // Provide human-friendly errors for complex configurations
+    this.config.jobs = await this.prepareJobs(this.config.jobs);
+    this._init = true;
+    debug('init was successful');
+    return this.config.jobs;
+  }
+
+  /**
+   * Validates and builds a complete job list without mutating the input
+   * array or its job definitions.  The returned array is only suitable for
+   * assignment after every job has succeeded.
+   *
+   * @param {Array} jobs
+   * @param {string[]} existingNames
+   * @returns {Promise<Array>}
+   */
+  async prepareJobs(
+    jobs,
+    existingNames = [],
+    cronCache = this.cronScheduleCache
+  ) {
+    if (!Array.isArray(jobs)) {
+      throw new TypeError('Jobs must be an Array');
+    }
+
+    const sourceJobs = [...jobs];
+    const preparedJobs = Array.from({ length: sourceJobs.length });
     const errors = [];
+    const validationContext = { statCache: new Map() };
 
-    /*
-    Jobs = [
-      'name',
-      { name: 'boot' },
-      { name: 'timeout', timeout: ms('3s') },
-      { name: 'cron', cron: '* * * * *' },
-      { name: 'cron with timeout', timeout: '3s', cron: '* * * * *' },
-      { name: 'interval', interval: ms('4s') }
-      { name: 'interval', path: '/some/path/to/script.js', interval: ms('4s') },
-      { name: 'timeout', timeout: 'three minutes' },
-      { name: 'interval', interval: 'one minute' },
-      { name: 'timeout', timeout: '3s' },
-      { name: 'interval', interval: '30d' },
-      { name: 'schedule object', interval: { schedules: [] } }
-    ]
-    */
-
-    this.config.jobs = await Promise.all(
-      this.config.jobs.map(async (job, index) => {
+    await Promise.all(
+      sourceJobs.map(async (job, index) => {
         try {
-          const names = getJobNames(this.config.jobs, index);
-          await validateJob(job, index, names, this.config);
-          return buildJob(job, this.config);
+          const names = [...getJobNames(sourceJobs, index), ...existingNames];
+          await validateJob(job, index, names, this.config, validationContext);
+          preparedJobs[index] = buildJob(job, this.config, cronCache);
         } catch (err) {
           errors.push(err);
         }
       })
     );
 
-    // If there were any errors then throw them
     if (errors.length > 0) {
       throw combineErrors(errors);
     }
 
-    // Otherwise set that init was called successfully
+    return preparedJobs;
+  }
+
+  /**
+   * Replaces the complete job list from a hot-reload payload.  Validation
+   * and normalization complete before `config.jobs` is swapped, so a bad
+   * reload cannot leave holes or a partially transformed list behind.
+   *
+   * @param {Array} [jobs]
+   * @returns {Promise<Array>}
+   */
+  async reload(jobs) {
+    debug('reload', jobs);
+
+    if (jobs !== undefined && !Array.isArray(jobs)) {
+      throw new TypeError('Jobs must be an Array');
+    }
+
+    const previousJobs = this.config.jobs;
+    if (!this._init) {
+      await this.init();
+    }
+
+    const sourceJobs = jobs === undefined ? this.config.jobs : jobs;
+    const nextJobs = await this.prepareJobs(sourceJobs);
+
+    this.config.jobs = nextJobs;
     this._init = true;
-    debug('init was successful');
+    await this.reconcileReloadSchedules();
+
+    this.emit('reload', nextJobs, previousJobs);
+    return nextJobs;
+  }
+
+  async reconcileReloadSchedules() {
+    const scheduledNames = new Set([
+      ...this.timeouts.keys(),
+      ...this.intervals.keys()
+    ]);
+
+    if (scheduledNames.size === 0) return;
+
+    const jobsByName = new Map(this.config.jobs.map((job) => [job.name, job]));
+
+    for (const name of scheduledNames) {
+      this.removeSafeTimer('timeouts', name);
+      this.removeSafeTimer('intervals', name);
+
+      if (jobsByName.has(name)) {
+        // eslint-disable-next-line no-await-in-loop
+        await this.start(name, { reload: true });
+      }
+    }
   }
 
   getWorkerMetadata(name, meta = {}) {
@@ -497,7 +587,7 @@ class Bree extends EventEmitter {
     }
   }
 
-  async start(name) {
+  async start(name, options = {}) {
     debug('start', name);
 
     if (!this._init) await this.init();
@@ -509,9 +599,10 @@ class Bree extends EventEmitter {
       }
 
       if (
-        this.timeouts.has(name) ||
-        this.intervals.has(name) ||
-        this.workers.has(name)
+        !options.reload &&
+        (this.timeouts.has(name) ||
+          this.intervals.has(name) ||
+          this.workers.has(name))
       ) {
         throw new Error(`Job "${name}" is already started`);
       }
@@ -693,35 +784,12 @@ class Bree extends EventEmitter {
       jobs = [jobs];
     }
 
-    const errors = [];
-    const addedJobs = [];
-
-    await Promise.all(
-      // handle `jobs` in case it is a Set or an Array
-      // <https://stackoverflow.com/a/42624575>
-      [...jobs].map(async (job_, index) => {
-        try {
-          const names = [
-            ...getJobNames(jobs, index),
-            ...getJobNames(this.config.jobs)
-          ];
-
-          await validateJob(job_, index, names, this.config);
-          const job = buildJob(job_, this.config);
-
-          addedJobs.push(job);
-        } catch (err) {
-          errors.push(err);
-        }
-      })
+    const addedJobs = await this.prepareJobs(
+      [...jobs],
+      getJobNames(this.config.jobs)
     );
 
     debug('jobs added', this.config.jobs);
-
-    // If there were any errors then throw them
-    if (errors.length > 0) {
-      throw combineErrors(errors);
-    }
 
     this.config.jobs.push(...addedJobs);
     return addedJobs;

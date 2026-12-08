@@ -8,7 +8,9 @@ const {
   isSANB,
   isSchedule,
   parseValue,
-  getJobPath
+  getJobPath,
+  resolveHasSeconds,
+  formatConfigValue
 } = require('./job-utils');
 
 const validateReservedJobName = (name) => {
@@ -66,7 +68,7 @@ const validateFunctionJob = (job, i) => {
   }
 };
 
-const validateJobPath = async (job, prefix, config) => {
+const validateJobPath = async (job, prefix, config, statCache) => {
   const errors = [];
 
   if (typeof job.path === 'function') {
@@ -96,7 +98,12 @@ const validateJobPath = async (job, prefix, config) => {
         );
     if (!isInvalidPath(path)) {
       try {
-        const stats = await fs.promises.stat(path);
+        let stats = statCache ? statCache.get(path) : undefined;
+        if (!stats) {
+          stats = await fs.promises.stat(path);
+          if (statCache) statCache.set(path, stats);
+        }
+
         if (!stats.isFile()) {
           throw new Error(`${prefix} path missing: ${path}`);
         }
@@ -135,14 +142,39 @@ const cronValidateWithSeconds = (job, config) => {
   };
 };
 
+const resolveCronValidateOptions = (job, config, hasSeconds) => {
+  if (hasSeconds) return cronValidateWithSeconds(job, config);
+
+  const configOverride =
+    config.cronValidate && config.cronValidate.override
+      ? config.cronValidate.override
+      : {};
+  const jobOverride =
+    job.cronValidate && job.cronValidate.override
+      ? job.cronValidate.override
+      : {};
+
+  return {
+    ...config.cronValidate,
+    ...job.cronValidate,
+    preset:
+      (job.cronValidate && job.cronValidate.preset) ||
+      (config.cronValidate && config.cronValidate.preset) ||
+      'default',
+    override: {
+      ...configOverride,
+      ...jobOverride,
+      useSeconds: false
+    }
+  };
+};
+
 const validateCron = (job, prefix, config) => {
   const errors = [];
 
   if (!isSchedule(job.cron)) {
-    // If `hasSeconds` was `true` then set `cronValidate` and inherit any existing options
-    const cronValidate = job.hasSeconds
-      ? cronValidateWithSeconds(job, config)
-      : job.cronValidate || config.cronValidate;
+    const hasSeconds = resolveHasSeconds(job, config);
+    const cronValidate = resolveCronValidateOptions(job, config, hasSeconds);
 
     //
     // validate cron pattern
@@ -176,7 +208,11 @@ const validateCron = (job, prefix, config) => {
 
       for (const message of result.getError()) {
         errors.push(
-          new Error(`${prefix} had an invalid cron pattern: ${message}`)
+          new Error(
+            `${prefix} had an invalid cron pattern for field "cron"=${formatConfigValue(
+              job.cron
+            )} with hasSeconds=${hasSeconds}: ${message}`
+          )
         );
       }
     }
@@ -190,13 +226,27 @@ const validateJobName = (job, i, reservedNames) => {
   const name = getName(job);
 
   if (!name) {
-    errors.push(new Error(`Job #${i + 1} is missing a name`));
+    const receivedName = job && typeof job === 'object' ? job.name : job;
+    const emptySlot = job === undefined ? '; the job slot is empty' : '';
+    errors.push(
+      new Error(
+        `Job #${
+          i + 1
+        } is missing a name for field "name" (received ${formatConfigValue(
+          receivedName
+        )})${emptySlot}`
+      )
+    );
   }
 
   // Throw an error if duplicate job names
   if (reservedNames.includes(name)) {
     errors.push(
-      new Error(`Job #${i + 1} has a duplicate job name of ${getName(job)}`)
+      new Error(
+        `Job #${
+          i + 1
+        } has a duplicate job name for field "name"=${formatConfigValue(name)}`
+      )
     );
   }
 
@@ -204,7 +254,7 @@ const validateJobName = (job, i, reservedNames) => {
 };
 
 // eslint-disable-next-line complexity
-const validate = async (job, i, names, config) => {
+const validate = async (job, i, names, config, context = {}) => {
   const errors = validateJobName(job, i, names);
 
   if (errors.length > 0) {
@@ -224,18 +274,34 @@ const validate = async (job, i, names, config) => {
   // Use a prefix for errors
   const prefix = `Job #${i + 1} named "${job.name}"`;
 
-  errors.push(...(await validateJobPath(job, prefix, config)));
+  errors.push(
+    ...(await validateJobPath(job, prefix, config, context.statCache))
+  );
 
   // Don't allow users to mix interval AND cron
   if (job.interval !== undefined && job.cron !== undefined) {
     errors.push(
-      new Error(`${prefix} cannot have both interval and cron configuration`)
+      new Error(
+        `${prefix} cannot have both interval and cron configuration: field "cron"=${formatConfigValue(
+          job.cron
+        )} and field "interval"=${formatConfigValue(
+          job.interval
+        )}; use only one schedule source`
+      )
     );
   }
 
   // Don't allow users to mix timeout AND date
   if (job.timeout !== undefined && job.date !== undefined) {
-    errors.push(new Error(`${prefix} cannot have both timeout and date`));
+    errors.push(
+      new Error(
+        `${prefix} cannot have both timeout and date configuration: field "timeout"=${formatConfigValue(
+          job.timeout
+        )} and field "date"=${formatConfigValue(
+          job.date
+        )}; use only one timing source`
+      )
+    );
   }
 
   const jobNameError = validateReservedJobName(job.name);
@@ -245,7 +311,13 @@ const validate = async (job, i, names, config) => {
 
   // Validate date
   if (job.date !== undefined && !(job.date instanceof Date)) {
-    errors.push(new Error(`${prefix} had an invalid Date of ${job.date}`));
+    errors.push(
+      new Error(
+        `${prefix} had an invalid Date for field "date"=${formatConfigValue(
+          job.date
+        )} (expected a Date instance)`
+      )
+    );
   }
 
   for (const prop of ['timeout', 'interval']) {
@@ -255,7 +327,11 @@ const validate = async (job, i, names, config) => {
       } catch (err) {
         errors.push(
           combineErrors([
-            new Error(`${prefix} had an invalid ${prop} of ${job.timeout}`),
+            new Error(
+              `${prefix} had an invalid ${prop} of ${formatConfigValue(
+                job[prop]
+              )} for field "${prop}"`
+            ),
             err
           ])
         );
@@ -267,7 +343,9 @@ const validate = async (job, i, names, config) => {
   if (job.hasSeconds !== undefined && typeof job.hasSeconds !== 'boolean') {
     errors.push(
       new Error(
-        `${prefix} had hasSeconds value of ${job.hasSeconds} (it must be a Boolean)`
+        `${prefix} had hasSeconds value of ${formatConfigValue(
+          job.hasSeconds
+        )} for field "hasSeconds" (it must be a Boolean)`
       )
     );
   }
@@ -276,7 +354,9 @@ const validate = async (job, i, names, config) => {
   if (job.cronValidate !== undefined && typeof job.cronValidate !== 'object') {
     errors.push(
       new Error(
-        `${prefix} had cronValidate value set, but it must be an Object`
+        `${prefix} had an invalid cronValidate value for field "cronValidate"=${formatConfigValue(
+          job.cronValidate
+        )}; it must be an Object`
       )
     );
   }
@@ -292,7 +372,9 @@ const validate = async (job, i, names, config) => {
   ) {
     errors.push(
       new Error(
-        `${prefix} had an invalid closeWorkersAfterMs value of ${job.closeWorkersAfterMs} (it must be a finite number > 0)`
+        `${prefix} had an invalid closeWorkerAfterMs value for field "closeWorkerAfterMs"=${formatConfigValue(
+          job.closeWorkerAfterMs
+        )} (it must be a finite number > 0)`
       )
     );
   }
@@ -305,7 +387,9 @@ const validate = async (job, i, names, config) => {
     } catch {
       errors.push(
         new Error(
-          `${prefix} had an invalid or unsupported timezone specified: ${job.timezone}`
+          `${prefix} had an invalid or unsupported timezone for field "timezone"=${formatConfigValue(
+            job.timezone
+          )}`
         )
       );
     }

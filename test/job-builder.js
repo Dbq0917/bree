@@ -130,7 +130,6 @@ test(
   {},
   {
     path: jobPathBasic,
-    cron: '* * * * *',
     interval: later.parse.cron('* * * * *')
   }
 );
@@ -142,7 +141,6 @@ test(
   {},
   {
     path: jobPathBasic,
-    cron: '* * * * *',
     interval: later.parse.cron('* * * * *'),
     hasSeconds: false
   }
@@ -155,7 +153,6 @@ test(
   {},
   {
     path: jobPathBasic,
-    cron: later.parse.cron('* * * * *'),
     interval: later.parse.cron('* * * * *')
   }
 );

@@ -162,7 +162,7 @@ test('throws during constructor if job-validator throws', async (t) => {
   const err = await t.throwsAsync(bree.init());
   t.is(
     err.message,
-    'Job #1 named "basic" had hasSeconds value of test (it must be a Boolean)'
+    'Job #1 named "basic" had hasSeconds value of "test" for field "hasSeconds" (it must be a Boolean)'
   );
 });
 

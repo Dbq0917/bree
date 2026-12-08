@@ -42,7 +42,10 @@ test('fails if job already exists', async (t) => {
   });
 
   const err = await t.throwsAsync(bree.add(['basic']));
-  t.regex(err.message, /Job .* has a duplicate job name of */);
+  t.regex(
+    err.message,
+    /Job .* has a duplicate job name for field "name"="basic"/
+  );
   t.falsy(bree.config.jobs[1]);
 });
 

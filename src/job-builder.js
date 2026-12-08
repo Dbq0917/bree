@@ -1,12 +1,32 @@
 const { join } = require('node:path');
 const isInvalidPath = require('is-invalid-path');
 const later = require('@breejs/later');
-const { isSANB, isSchedule, parseValue, getJobPath } = require('./job-utils');
+const {
+  isSANB,
+  isSchedule,
+  parseValue,
+  getJobPath,
+  resolveHasSeconds
+} = require('./job-utils');
 
 later.date.localTime();
 
+const getCronSchedule = (expression, hasSeconds, cronCache) => {
+  if (cronCache instanceof Map) {
+    const cacheKey = `${hasSeconds ? 'seconds' : 'minutes'}:${expression}`;
+    const cachedSchedule = cronCache.get(cacheKey);
+    if (cachedSchedule) return cachedSchedule;
+
+    const schedule = later.parse.cron(expression, hasSeconds);
+    cronCache.set(cacheKey, schedule);
+    return schedule;
+  }
+
+  return later.parse.cron(expression, hasSeconds);
+};
+
 // eslint-disable-next-line complexity
-const buildJob = (job, config) => {
+const buildJob = (job, config, cronCache) => {
   if (isSANB(job)) {
     const path = join(
       config.root,
@@ -42,6 +62,8 @@ const buildJob = (job, config) => {
 
     return jobObject;
   }
+
+  job = { ...job };
 
   // Process job.path
   if (typeof job.path === 'function') {
@@ -87,13 +109,15 @@ const buildJob = (job, config) => {
   if (job.cron !== undefined) {
     if (isSchedule(job.cron)) {
       job.interval = job.cron;
-      // Delete job.cron;
     } else {
-      job.interval = later.parse.cron(
+      job.interval = getCronSchedule(
         job.cron,
-        job.hasSeconds === undefined ? config.hasSeconds : job.hasSeconds
+        resolveHasSeconds(job, config),
+        cronCache
       );
     }
+
+    delete job.cron;
   }
 
   // If timeout was undefined, cron was undefined,

@@ -146,6 +146,7 @@
   },
   "scripts": {
     "ava": "cross-env NODE_ENV=test ava",
+    "bench:reload": "node benchmark/reload-load.js",
     "lint": "npm run lint:js && npm run lint:md && fixpack",
     "lint:js": "xo --fix --ignore examples/",
     "lint:md": "remark . -qfo",

@@ -25,7 +25,8 @@ declare class Bree extends EventEmitter {
   ) => Record<string, unknown>;
 
   run: AsyncFunction<[name?: string], void>;
-  start: AsyncFunction<[name?: string], void>;
+  start: AsyncFunction<[name?: string, options?: { reload?: boolean }], void>;
+
   stop: AsyncFunction<[name?: string], void>;
   add: AsyncFunction<
     [
@@ -39,6 +40,19 @@ declare class Bree extends EventEmitter {
   >;
 
   remove: AsyncFunction<[name?: string], void>;
+
+  prepareJobs: AsyncFunction<
+    [
+      jobs: Array<string | (() => void) | Bree.JobOptions>,
+      existingNames?: string[]
+    ],
+    Bree.Job[]
+  >;
+
+  reload: AsyncFunction<
+    [jobs?: Array<string | (() => void) | Bree.JobOptions>],
+    Bree.Job[]
+  >;
 
   removeSafeTimer: (type: string, name: string) => void;
 

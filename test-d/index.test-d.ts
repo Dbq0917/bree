@@ -10,4 +10,6 @@ expectType<Bree['stop']>(bree.stop);
 expectType<Bree['run']>(bree.run);
 expectType<Bree['add']>(bree.add);
 expectType<Bree['remove']>(bree.remove);
+expectType<Bree['reload']>(bree.reload);
+expectType<Bree['prepareJobs']>(bree.prepareJobs);
 expectType<Bree['createWorker']>(bree.createWorker);
