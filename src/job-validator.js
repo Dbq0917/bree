@@ -20,7 +20,18 @@ const validateReservedJobName = (name) => {
   }
 };
 
-const validateStringJob = async (job, i, config) => {
+const getStatPromise = (path, statCache) => {
+  let statsPromise = statCache instanceof Map ? statCache.get(path) : undefined;
+
+  if (!statsPromise) {
+    statsPromise = fs.promises.stat(path);
+    if (statCache instanceof Map) statCache.set(path, statsPromise);
+  }
+
+  return statsPromise;
+};
+
+const validateStringJob = async (job, i, config, statCache) => {
   const errors = [];
 
   const jobNameError = validateReservedJobName(job);
@@ -44,7 +55,8 @@ const validateStringJob = async (job, i, config) => {
     getJobPath(job, config.acceptedExtensions, config.defaultExtension)
   );
 
-  const stats = await fs.promises.stat(path);
+  const stats = await getStatPromise(path, statCache);
+
   if (!stats.isFile()) {
     throw new Error(`Job #${i + 1} "${job}" path missing: ${path}`);
   }
@@ -66,7 +78,7 @@ const validateFunctionJob = (job, i) => {
   }
 };
 
-const validateJobPath = async (job, prefix, config) => {
+const validateJobPath = async (job, prefix, config, statCache) => {
   const errors = [];
 
   if (typeof job.path === 'function') {
@@ -96,7 +108,7 @@ const validateJobPath = async (job, prefix, config) => {
         );
     if (!isInvalidPath(path)) {
       try {
-        const stats = await fs.promises.stat(path);
+        const stats = await getStatPromise(path, statCache);
         if (!stats.isFile()) {
           throw new Error(`${prefix} path missing: ${path}`);
         }
@@ -135,7 +147,49 @@ const cronValidateWithSeconds = (job, config) => {
   };
 };
 
-const validateCron = (job, prefix, config) => {
+const stableSerialize = (value) => {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+  }
+
+  if (typeof value === 'object') {
+    const entries = Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableSerialize(value[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+
+  return `[${typeof value}${value && value.name ? `:${value.name}` : ''}]`;
+};
+
+const getCronValidationMessages = (job, cronValidate, validationCache) => {
+  if (!(validationCache instanceof Map)) {
+    const result = cron(job.cron, cronValidate);
+    return result.isValid() ? [] : result.getError();
+  }
+
+  const cacheKey = stableSerialize({ cron: job.cron, cronValidate });
+  let cachedResult = validationCache.get(cacheKey);
+
+  if (!cachedResult) {
+    const result = cron(job.cron, cronValidate);
+    cachedResult = {
+      messages: result.isValid() ? [] : result.getError()
+    };
+    validationCache.set(cacheKey, cachedResult);
+  }
+
+  return cachedResult.messages;
+};
+
+const validateCron = (job, prefix, config, context = {}) => {
   const errors = [];
 
   if (!isSchedule(job.cron)) {
@@ -150,9 +204,13 @@ const validateCron = (job, prefix, config) => {
     //
     //  <https://github.com/Airfooox/cron-validate/issues/67>
     //
-    const result = cron(job.cron, cronValidate);
+    const messages = getCronValidationMessages(
+      job,
+      cronValidate,
+      context.cronValidationCache
+    );
 
-    if (!result.isValid()) {
+    if (messages.length > 0) {
       // NOTE: it is always valid
       // const schedule = later.schedule(
       //   later.parse.cron(
@@ -174,7 +232,7 @@ const validateCron = (job, prefix, config) => {
       //   );
       // }
 
-      for (const message of result.getError()) {
+      for (const message of messages) {
         errors.push(
           new Error(`${prefix} had an invalid cron pattern: ${message}`)
         );
@@ -185,7 +243,7 @@ const validateCron = (job, prefix, config) => {
   return errors;
 };
 
-const validateJobName = (job, i, reservedNames) => {
+const validateJobName = (job, i, reservedNames, context = {}) => {
   const errors = [];
   const name = getName(job);
 
@@ -194,7 +252,11 @@ const validateJobName = (job, i, reservedNames) => {
   }
 
   // Throw an error if duplicate job names
-  if (reservedNames.includes(name)) {
+  const hasDuplicateName = context.duplicateNames
+    ? context.duplicateNames.has(name)
+    : Array.isArray(reservedNames) && reservedNames.includes(name);
+
+  if (name && hasDuplicateName) {
     errors.push(
       new Error(`Job #${i + 1} has a duplicate job name of ${getName(job)}`)
     );
@@ -203,9 +265,9 @@ const validateJobName = (job, i, reservedNames) => {
   return errors;
 };
 
-// eslint-disable-next-line complexity
-const validate = async (job, i, names, config) => {
-  const errors = validateJobName(job, i, names);
+// eslint-disable-next-line complexity, max-params
+const validate = async (job, i, names, config, context = {}) => {
+  const errors = validateJobName(job, i, names, context);
 
   if (errors.length > 0) {
     throw combineErrors(errors);
@@ -213,7 +275,7 @@ const validate = async (job, i, names, config) => {
 
   // Support a simple string which we will transform to have a path
   if (isSANB(job)) {
-    return validateStringJob(job, i, config);
+    return validateStringJob(job, i, config, context.pathStatCache);
   }
 
   // Job is a function
@@ -224,7 +286,9 @@ const validate = async (job, i, names, config) => {
   // Use a prefix for errors
   const prefix = `Job #${i + 1} named "${job.name}"`;
 
-  errors.push(...(await validateJobPath(job, prefix, config)));
+  errors.push(
+    ...(await validateJobPath(job, prefix, config, context.pathStatCache))
+  );
 
   // Don't allow users to mix interval AND cron
   if (job.interval !== undefined && job.cron !== undefined) {
@@ -282,7 +346,7 @@ const validate = async (job, i, names, config) => {
   }
 
   if (job.cron !== undefined) {
-    errors.push(...validateCron(job, prefix, config));
+    errors.push(...validateCron(job, prefix, config, context));
   }
 
   // Validate closeWorkerAfterMs

@@ -19,10 +19,11 @@ const {
   getName,
   getHumanToMs,
   parseValue,
-  getJobNames
+  getDuplicateNames
 } = require('./job-utils');
 const buildJob = require('./job-builder');
 const validateJob = require('./job-validator');
+const JobNameIndex = require('./job-name-index');
 
 function omit(obj, props) {
   obj = { ...obj };
@@ -171,6 +172,7 @@ class Bree extends EventEmitter {
     this.workers = new Map();
     this.timeouts = new Map();
     this.intervals = new Map();
+    this.jobIndex = new JobNameIndex();
 
     this.isSchedule = isSchedule;
     this.getWorkerMetadata = this.getWorkerMetadata.bind(this);
@@ -290,12 +292,22 @@ class Bree extends EventEmitter {
     ]
     */
 
+    const validationContext = {
+      duplicateNames: getDuplicateNames(this.config.jobs),
+      pathStatCache: new Map(),
+      cronValidationCache: new Map(),
+      cronScheduleCache: new Map()
+    };
+
     this.config.jobs = await Promise.all(
       this.config.jobs.map(async (job, index) => {
         try {
-          const names = getJobNames(this.config.jobs, index);
-          await validateJob(job, index, names, this.config);
-          return buildJob(job, this.config);
+          await validateJob(job, index, [], this.config, validationContext);
+          return buildJob(
+            job,
+            this.config,
+            validationContext.cronScheduleCache
+          );
         } catch (err) {
           errors.push(err);
         }
@@ -309,6 +321,7 @@ class Bree extends EventEmitter {
 
     // Otherwise set that init was called successfully
     this._init = true;
+    this.jobIndex.rebuild(this.config.jobs);
     debug('init was successful');
   }
 
@@ -320,7 +333,7 @@ class Bree extends EventEmitter {
         'bree.init() was not called, see <https://github.com/breejs/bree/blob/master/UPGRADING.md#upgrading-from-v8-to-v9>'
       );
 
-    const job = this.config.jobs.find((j) => j.name === name);
+    const job = this.jobIndex.get(name);
     if (!job) {
       throw new Error(`Job "${name}" does not exist`);
     }
@@ -353,7 +366,7 @@ class Bree extends EventEmitter {
     if (!this._init) await this.init();
 
     if (name) {
-      const job = this.config.jobs.find((j) => j.name === name);
+      const job = this.jobIndex.get(name);
       if (!job) {
         throw new Error(`Job "${name}" does not exist`);
       }
@@ -503,7 +516,7 @@ class Bree extends EventEmitter {
     if (!this._init) await this.init();
 
     if (name) {
-      const job = this.config.jobs.find((j) => j.name === name);
+      const job = this.jobIndex.get(name);
       if (!job) {
         throw new Error(`Job ${name} does not exist`);
       }
@@ -694,22 +707,26 @@ class Bree extends EventEmitter {
     }
 
     const errors = [];
-    const addedJobs = [];
+    const incomingJobs = jobs;
+    const addedJobs = Array.from({ length: incomingJobs.length });
+    const validationContext = {
+      duplicateNames: getDuplicateNames([...this.config.jobs, ...incomingJobs]),
+      pathStatCache: new Map(),
+      cronValidationCache: new Map(),
+      cronScheduleCache: new Map()
+    };
 
     await Promise.all(
       // handle `jobs` in case it is a Set or an Array
       // <https://stackoverflow.com/a/42624575>
-      [...jobs].map(async (job_, index) => {
+      incomingJobs.map(async (job_, index) => {
         try {
-          const names = [
-            ...getJobNames(jobs, index),
-            ...getJobNames(this.config.jobs)
-          ];
-
-          await validateJob(job_, index, names, this.config);
-          const job = buildJob(job_, this.config);
-
-          addedJobs.push(job);
+          await validateJob(job_, index, [], this.config, validationContext);
+          addedJobs[index] = buildJob(
+            job_,
+            this.config,
+            validationContext.cronScheduleCache
+          );
         } catch (err) {
           errors.push(err);
         }
@@ -724,6 +741,7 @@ class Bree extends EventEmitter {
     }
 
     this.config.jobs.push(...addedJobs);
+    this.jobIndex.rebuild(this.config.jobs);
     return addedJobs;
   }
 
@@ -732,7 +750,7 @@ class Bree extends EventEmitter {
 
     if (!this._init) await this.init();
 
-    const job = this.config.jobs.find((j) => j.name === name);
+    const job = this.jobIndex.get(name);
     if (!job) {
       throw new Error(`Job "${name}" does not exist`);
     }
@@ -741,6 +759,7 @@ class Bree extends EventEmitter {
     await this.stop(name);
 
     this.config.jobs = this.config.jobs.filter((j) => j.name !== name);
+    this.jobIndex.rebuild(this.config.jobs);
   }
 
   /**
@@ -781,6 +800,7 @@ class Bree extends EventEmitter {
       !this.intervals.has(name)
     ) {
       this.config.jobs = this.config.jobs.filter((j) => j.name !== name);
+      this.jobIndex.rebuild(this.config.jobs);
     }
   }
 }

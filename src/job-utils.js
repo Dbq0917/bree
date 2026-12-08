@@ -105,6 +105,44 @@ const getJobNames = (jobs, excludeIndex) => {
 };
 
 /**
+ * Counts valid job names in one pass.
+ *
+ * @param {any[]} jobs
+ * @returns {Map<string, number>}
+ */
+const getNameCounts = (jobs) => {
+  const counts = new Map();
+
+  if (!Array.isArray(jobs)) return counts;
+
+  for (const job of jobs) {
+    const name = getName(job);
+    if (!name) continue;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+
+  return counts;
+};
+
+/**
+ * Returns every name that occurs more than once.  All occurrences of a
+ * duplicated name remain part of the result so validation can report each
+ * original job index separately.
+ *
+ * @param {any[]} jobs
+ * @returns {Set<string>}
+ */
+const getDuplicateNames = (jobs) => {
+  const duplicateNames = new Set();
+
+  for (const [name, count] of getNameCounts(jobs)) {
+    if (count > 1) duplicateNames.add(name);
+  }
+
+  return duplicateNames;
+};
+
+/**
  * Processes job name to generate a partial path for the job
  * Allows for resiliancy when the path extensions are either
  * provided or not on both default and accepted extensions
@@ -130,6 +168,8 @@ const getJobPath = (name, acceptedExtensions, defaultExtension) => {
 
 module.exports = {
   getHumanToMs,
+  getDuplicateNames,
+  getNameCounts,
   getJobNames,
   getJobPath,
   getName,

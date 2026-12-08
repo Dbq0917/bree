@@ -17,6 +17,15 @@ declare class Bree extends EventEmitter {
   workers: Map<string, Worker>;
   timeouts: Map<string, Timeout>;
   intervals: Map<string, Interval>;
+  jobIndex: {
+    readonly size: number;
+    get(name: string): Bree.Job | undefined;
+    getIndex(name: string): number;
+    getIndices(name: string): number[];
+    getAll(name: string): Bree.Job[];
+    has(name: string): boolean;
+    rebuild(jobs: Bree.Job[]): unknown;
+  };
 
   isSchedule: (value: any) => boolean;
   getWorkerMetadata: (

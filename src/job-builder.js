@@ -5,8 +5,22 @@ const { isSANB, isSchedule, parseValue, getJobPath } = require('./job-utils');
 
 later.date.localTime();
 
+const getCronSchedule = (expression, hasSeconds, cronCache) => {
+  if (cronCache instanceof Map) {
+    const cacheKey = `${hasSeconds ? 'seconds' : 'minutes'}:${expression}`;
+    const cachedSchedule = cronCache.get(cacheKey);
+    if (cachedSchedule) return cachedSchedule;
+
+    const schedule = later.parse.cron(expression, hasSeconds);
+    cronCache.set(cacheKey, schedule);
+    return schedule;
+  }
+
+  return later.parse.cron(expression, hasSeconds);
+};
+
 // eslint-disable-next-line complexity
-const buildJob = (job, config) => {
+const buildJob = (job, config, cronCache) => {
   if (isSANB(job)) {
     const path = join(
       config.root,
@@ -89,9 +103,10 @@ const buildJob = (job, config) => {
       job.interval = job.cron;
       // Delete job.cron;
     } else {
-      job.interval = later.parse.cron(
+      job.interval = getCronSchedule(
         job.cron,
-        job.hasSeconds === undefined ? config.hasSeconds : job.hasSeconds
+        job.hasSeconds === undefined ? config.hasSeconds : job.hasSeconds,
+        cronCache
       );
     }
   }
