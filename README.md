@@ -37,6 +37,7 @@
 * [Writing jobs with Promises and async-await](#writing-jobs-with-promises-and-async-await)
 * [Callbacks, Done, and Completion States](#callbacks-done-and-completion-states)
 * [Long-running jobs](#long-running-jobs)
+* [Timeouts, Retries, and Concurrency Limits](#timeouts-retries-and-concurrency-limits)
 * [Complex timeouts and intervals](#complex-timeouts-and-intervals)
 * [Custom Worker Options](#custom-worker-options)
 * [Using functions for jobs](#using-functions-for-jobs)
@@ -362,6 +363,9 @@ Here is the full list of options and their defaults.  See [src/index.js](https:/
 | `hasSeconds`            | Boolean  | `false`                | This value is passed to `later` for parsing jobs, and can be overridden on a per job basis.  See [later cron parsing](https://breejs.github.io/later/parsers.html#cron) documentation for more insight. Note that setting this to `true` will automatically set `cronValidate` defaults to have `{ preset: 'default', override: { useSeconds: true } }`                                                                                                  |
 | `cronValidate`          | Object   | `{}`                   | This value is passed to `cron-validate` for validation of cron expressions.  See the [cron-validate](https://github.com/Airfooox/cron-validate) documentation for more insight.                                                                                                                                                                                                                                                                          |
 | `closeWorkerAfterMs`    | Number   | `0`                    | If you set a value greater than `0` here, then it will terminate workers after this specified time (in milliseconds).  **As of v6.0.0, workers now terminate after they have been signaled as "online" (as opposed to previous versions which did not take this into account and started the timer when jobs were initially "run").**  By default there is no termination done, and jobs can run for infinite periods of time.                           |
+| `maxConcurrency`        | Number   | `20`                   | Maximum number of workers allowed to run at the same time.  Additional jobs are queued in FIFO order and started as workers finish.  Set to `0` or `Infinity` for no limit.                                                                                                                                                                                                                                                                              |
+| `maxRetries`            | Number   | `0`                    | Default number of additional attempts after a worker exits with a non-zero code or is terminated by its run timeout.  Set to `0` to disable retries.                                                                                                                                                                                                                                                                                                     |
+| `retryDelay`            | Number   | `0`                    | Default delay in milliseconds before a retry is started.  Number, human-readable, and `ms` String values are supported.                                                                                                                                                                                                                                                                                                                                  |
 | `defaultRootIndex`      | String   | `index.js`             | This value should be the file name inside of the `root` directory option (if you pass a `root` directory or use the default `root` String value (and your index file name is different than `index.js`).                                                                                                                                                                                                                                                 |
 | `defaultExtension`      | String   | `js`                   | This value can either be `js` or `mjs`.  The default is `js`, and is the default extension added to jobs that are simply defined with a name and without a path.  For example, if you define a job `test`, then it will look for `/path/to/root/test.js` as the file used for workers.                                                                                                                                                                   |
 | `acceptedExtensions`    | Array    | `['.js', '.mjs']`      | This defines all of the accepted extensions for file validation and job creation. Please note if you add to this list you must override the `createWorker` function to properly handle the new file types.                                                                                                                                                                                                                                               |
@@ -386,7 +390,9 @@ See [Interval, Timeout, Date, and Cron Validate](#interval-timeout-date-and-cron
 | `timezone`             | String                             | Overrides the [Instance Options](#instance-options) `timezone` property if set.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `hasSeconds`           | Boolean                            | Overrides the [Instance Options](#instance-options) `hasSeconds` property if set.  Note that setting this to `true` will automatically set `cronValidate` defaults to have `{ preset: 'default', override: { useSeconds: true } }`                                                                                                                                                                                                                                                                              |
 | `cronValidate`         | Object                             | Overrides the [Instance Options](#instance-options) `cronValidate` property if set.                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `closeWorkerAfterMs`   | Number                             | Overrides the [Instance Options](#instance-options) `closeWorkerAfterMs` property if set.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `closeWorkerAfterMs`   | Number                             | Overrides the [Instance Options](#instance-options) `closeWorkerAfterMs` property if set.  This is the per-job run timeout and is also available as `runTimeout` (which additionally accepts human-readable and `ms` String values).                                                                                                                                                                                                                                                                            |
+| `maxRetries`           | Number                             | Overrides the [Instance Options](#instance-options) `maxRetries` property if set.  Number of additional attempts after a failure or timeout.                                                                                                                                                                                                                                                                                                                                                                    |
+| `retryDelay`           | Number                             | Overrides the [Instance Options](#instance-options) `retryDelay` property if set.  Delay before retrying a failed job.                                                                                                                                                                                                                                                                                                                                                                                          |
 | `worker`               | Object                             | Overrides the [Instance Options](#instance-options) `worker` property if set.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `outputWorkerMetadata` | Boolean                            | Overrides the [Instance Options](#instance-options) `outputWorkerMetadata` property if set.                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
@@ -550,6 +556,47 @@ By default, workers run indefinitely and are not closed until they exit (e.g. vi
 If you wish to specify a maximum time (in milliseconds) that a worker can run, then pass `closeWorkerAfterMs` (Number) either as a default option when creating a `new Bree()` instance (e.g. `new Bree({ closeWorkerAfterMs: ms('10s') })`) or on a per-job configuration, e.g. `{ name: 'beep', closeWorkerAfterMs: ms('5m') }`.
 
 As of v6.0.0 when you pass `closeWorkerAfterMs`, the timer will start once the worker is signaled as "online" (as opposed to previous versions which did not take this into account).
+
+
+## Timeouts, Retries, and Concurrency Limits
+
+Use `closeWorkerAfterMs` or `runTimeout` as an execution deadline.  The timer starts when the worker comes online.  If the deadline is reached, Bree terminates that worker immediately; a hung database connection cannot keep the queue blocked forever.
+
+Every worker is isolated.  A timeout, thrown error, or non-zero exit only affects the job that produced it and never rejects the whole batch.
+
+Configure retries on the instance or per job:
+
+```js
+const bree = new Bree({
+  root,
+  maxConcurrency: 10,
+  maxRetries: 2,
+  retryDelay: '5s',
+  jobs: [
+    { name: 'accounts', runTimeout: '30s' },
+    // this job gets its own limits and retry policy
+    {
+      name: 'invoices',
+      path: '/path/to/invoices.js',
+      closeWorkerAfterMs: 10_000,
+      maxRetries: 3,
+      retryDelay: 1_000
+    }
+  ]
+});
+```
+
+`maxRetries` is the number of additional attempts, so a value of `2` means at most three attempts.  `maxConcurrency` is a global FIFO gate: workers beyond the limit stay queued and start as capacity becomes available.
+
+After every failed attempt Bree emits `job retry` and records the error.  When the retry budget is exhausted it emits `job failed`.  Successful jobs emit `job completed`.  The final error is available at:
+
+```js
+bree.lastErrors.get('accounts');
+bree.failures.get('accounts');
+bree.config.jobs.find((job) => job.name === 'accounts').lastError;
+```
+
+The failure record includes `attempts`, `maxRetries`, `timedOut`, `exitCode`, and `willRetry`.
 
 
 ## Complex timeouts and intervals

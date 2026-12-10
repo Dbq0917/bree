@@ -14,9 +14,16 @@ declare class Bree extends EventEmitter {
   config: Bree.BreeConfigs;
 
   closeWorkerAfterMs: Map<string, Timeout>;
+  retryTimers: Map<string, Timeout>;
   workers: Map<string, Worker>;
   timeouts: Map<string, Timeout>;
   intervals: Map<string, Interval>;
+  queue: Array<{ name: string; attempt: number }>;
+  queued: Set<string>;
+  attempts: Map<string, Record<string, unknown>>;
+  stopping: Set<string>;
+  lastErrors: Map<string, Error>;
+  failures: Map<string, Record<string, unknown>>;
 
   isSchedule: (value: any) => boolean;
   getWorkerMetadata: (
@@ -80,6 +87,21 @@ declare namespace Bree {
     hasSeconds?: boolean;
     cronValidate?: Record<string, unknown>;
     closeWorkerAfterMs?: number;
+    runTimeout?: number | string | false;
+    timeoutMs?: number | string | false;
+    executionTimeout?: number | string | false;
+    maxRuntime?: number | string | false;
+    maxRunTime?: number | string | false;
+    jobTimeout?: number | string | false;
+    maxRetries?: number;
+    retries?: number;
+    retryCount?: number;
+    retryDelay?: number | string;
+    retryInterval?: number | string;
+    retryAfter?: number | string;
+    lastError?: Error;
+    lastFailure?: Record<string, unknown>;
+    lastAttempts?: number;
     worker?: Partial<WorkerOptions>;
     outputWorkerMetadata?: boolean;
     timezone?: string;
@@ -115,10 +137,20 @@ declare namespace Bree {
     hasSeconds: boolean;
     cronValidate: Record<string, unknown>;
     closeWorkerAfterMs: number;
+    maxConcurrency: number;
+    maxRetries: number;
+    retryDelay: number | boolean;
     defaultRootIndex: string;
     defaultExtension: string;
     acceptedExtensions: string[];
     worker: WorkerOptions;
+    concurrency?: number;
+    concurrencyLimit?: number;
+    maxWorkers?: number;
+    retries?: number;
+    retryCount?: number;
+    retryInterval?: number | string;
+    retryAfter?: number | string;
     errorHandler?: (error: unknown, data: ErrorHandlerData) => void;
     workerMessageHandler?: (data: MessageHandlerData) => void;
     outputWorkerMetadata: boolean;

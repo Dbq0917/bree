@@ -5,6 +5,26 @@ const { isSANB, isSchedule, parseValue, getJobPath } = require('./job-utils');
 
 later.date.localTime();
 
+const RUN_TIMEOUT_PROPS = [
+  'runTimeout',
+  'timeoutMs',
+  'executionTimeout',
+  'maxRuntime',
+  'maxRunTime',
+  'jobTimeout',
+  'closeWorkerAfterMs'
+];
+const RETRY_COUNT_PROPS = ['maxRetries', 'retries', 'retryCount'];
+const RETRY_DELAY_PROPS = ['retryDelay', 'retryInterval', 'retryAfter'];
+
+const copyDefaults = (jobObject, config) => {
+  for (const prop of [...RETRY_COUNT_PROPS, ...RETRY_DELAY_PROPS]) {
+    if (config[prop] !== undefined) jobObject[prop] = config[prop];
+  }
+
+  return jobObject;
+};
+
 // eslint-disable-next-line complexity
 const buildJob = (job, config) => {
   if (isSANB(job)) {
@@ -23,7 +43,7 @@ const buildJob = (job, config) => {
       jobObject.timezone = config.timezone;
     }
 
-    return jobObject;
+    return copyDefaults(jobObject, config);
   }
 
   if (typeof job === 'function') {
@@ -40,7 +60,7 @@ const buildJob = (job, config) => {
       jobObject.timezone = config.timezone;
     }
 
-    return jobObject;
+    return copyDefaults(jobObject, config);
   }
 
   // Process job.path
@@ -81,6 +101,14 @@ const buildJob = (job, config) => {
 
   if (job.interval !== undefined) {
     job.interval = parseValue(job.interval);
+  }
+
+  for (const prop of RUN_TIMEOUT_PROPS) {
+    if (job[prop] !== undefined) job[prop] = parseValue(job[prop]);
+  }
+
+  for (const prop of RETRY_DELAY_PROPS) {
+    if (job[prop] !== undefined) job[prop] = parseValue(job[prop]);
   }
 
   // Build cron

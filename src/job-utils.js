@@ -83,6 +83,29 @@ const parseValue = (value) => {
 };
 
 /**
+ * Parses a non-negative integer value.
+ *
+ * @param {any} value
+ * @param {string} name
+ * @returns {number}
+ */
+const parseNonNegativeInteger = (value, name = 'Value') => {
+  if (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    Number.isFinite(Number(value))
+  ) {
+    value = Number(value);
+  }
+
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+
+  return value;
+};
+
+/**
  * Processes job objects extracting their names
  * Can conditionaly skip records by their index
  *
@@ -135,5 +158,6 @@ module.exports = {
   getName,
   isSANB,
   isSchedule,
+  parseNonNegativeInteger,
   parseValue
 };

@@ -19,6 +19,7 @@ const {
   getName,
   getHumanToMs,
   parseValue,
+  parseNonNegativeInteger,
   getJobNames
 } = require('./job-utils');
 const buildJob = require('./job-builder');
@@ -31,6 +32,25 @@ function omit(obj, props) {
 }
 
 const debug = debuglog('bree');
+
+const RUN_TIMEOUT_PROPS = [
+  'runTimeout',
+  'timeoutMs',
+  'executionTimeout',
+  'maxRuntime',
+  'maxRunTime',
+  'jobTimeout',
+  'closeWorkerAfterMs'
+];
+
+const RETRY_COUNT_PROPS = ['maxRetries', 'retries', 'retryCount'];
+const RETRY_DELAY_PROPS = ['retryDelay', 'retryInterval', 'retryAfter'];
+
+const firstDefined = (object, props) => {
+  for (const prop of props) {
+    if (object && object[prop] !== undefined) return object[prop];
+  }
+};
 
 class ImportError extends Error {}
 
@@ -71,6 +91,13 @@ class Bree extends EventEmitter {
       cronValidate: {},
       // If you set a value > 0 here, then it will terminate workers after this time (ms)
       closeWorkerAfterMs: 0,
+      // Maximum number of workers that can run at the same time.
+      // Set to `0` or `Infinity` for no limit.
+      maxConcurrency: 20,
+      // Default number of retries after a worker fails or times out
+      maxRetries: 0,
+      // Default delay between retries (ms or human-readable value)
+      retryDelay: 0,
       // Could also be mjs if desired
       // (this is the default extension if you just specify a job's name without ".js" or ".mjs")
       defaultRootIndex: 'index.js',
@@ -107,6 +134,40 @@ class Bree extends EventEmitter {
       outputWorkerMetadata: false,
       ...config
     };
+
+    if (
+      config &&
+      (config.concurrency !== undefined ||
+        config.concurrencyLimit !== undefined ||
+        config.maxWorkers !== undefined) &&
+      config.maxConcurrency === undefined
+    ) {
+      this.config.maxConcurrency =
+        config.concurrency === undefined
+          ? config.concurrencyLimit === undefined
+            ? config.maxWorkers
+            : config.concurrencyLimit
+          : config.concurrency;
+    }
+
+    if (
+      config &&
+      (config.retries !== undefined || config.retryCount !== undefined) &&
+      config.maxRetries === undefined
+    )
+      this.config.maxRetries =
+        config.retries === undefined ? config.retryCount : config.retries;
+
+    if (
+      config &&
+      (config.retryInterval !== undefined || config.retryAfter !== undefined) &&
+      config.retryDelay === undefined
+    ) {
+      this.config.retryDelay =
+        config.retryInterval === undefined
+          ? config.retryAfter
+          : config.retryInterval;
+    }
 
     // `defaultExtension` option should not start with a period
     if (this.config.defaultExtension.indexOf('.') === 0)
@@ -168,9 +229,17 @@ class Bree extends EventEmitter {
     debug('config', this.config);
 
     this.closeWorkerAfterMs = new Map();
+    this.retryTimers = new Map();
     this.workers = new Map();
     this.timeouts = new Map();
     this.intervals = new Map();
+    this.queue = [];
+    this.queued = new Set();
+    this.attempts = new Map();
+    this._draining = false;
+    this.stopping = new Set();
+    this.lastErrors = new Map();
+    this.failures = new Map();
 
     this.isSchedule = isSchedule;
     this.getWorkerMetadata = this.getWorkerMetadata.bind(this);
@@ -218,6 +287,30 @@ class Bree extends EventEmitter {
     // Validate interval
     this.config.interval = this.parseValue(this.config.interval);
     debug('interval', this.config.interval);
+
+    // Validate retries and concurrency controls
+    if (this.config.maxRetries === false) this.config.maxRetries = 0;
+    if (this.config.maxConcurrency === false) this.config.maxConcurrency = 0;
+    this.config.maxRetries = parseNonNegativeInteger(
+      this.config.maxRetries,
+      '`maxRetries`'
+    );
+    this.config.retryDelay = this.parseValue(this.config.retryDelay);
+    if (this.config.maxConcurrency !== Infinity) {
+      this.config.maxConcurrency = parseNonNegativeInteger(
+        this.config.maxConcurrency,
+        '`maxConcurrency`'
+      );
+    }
+    for (const prop of RUN_TIMEOUT_PROPS) {
+      if (this.config[prop] !== undefined) {
+        this.config[prop] = this.parseValue(this.config[prop]);
+      }
+    }
+
+    debug('maxRetries', this.config.maxRetries);
+    debug('retryDelay', this.config.retryDelay);
+    debug('maxConcurrency', this.config.maxConcurrency);
 
     //
     // if `this.config.jobs` is an empty array
@@ -358,7 +451,7 @@ class Bree extends EventEmitter {
         throw new Error(`Job "${name}" does not exist`);
       }
 
-      if (this.workers.has(name)) {
+      if (this.workers.has(name) || this.queued.has(name)) {
         this.config.logger.warn(
           new Error(`Job "${name}" is already running`),
           this.getWorkerMetadata(name)
@@ -366,135 +459,386 @@ class Bree extends EventEmitter {
         return;
       }
 
-      debug('starting worker', name);
-      const object = {
-        ...this.config.worker,
-        ...job.worker,
-        workerData: {
-          job: {
-            ...job,
-            ...(job.worker ? { worker: omit(job.worker, ['env']) } : {})
-          },
-          ...(this.config.worker && this.config.worker.workerData
-            ? this.config.worker.workerData
-            : {}),
-          ...(job.worker && job.worker.workerData ? job.worker.workerData : {})
-        }
-      };
-      this.workers.set(name, this.createWorker(job.path, object));
-      this.emit('worker created', name);
-      debug('worker started', name);
-
-      const prefix = `Worker for job "${name}"`;
-      this.workers.get(name).on('online', () => {
-        // If we specified a value for `closeWorkerAfterMs`
-        // then we need to terminate it after that execution time
-        const closeWorkerAfterMs = Number.isFinite(job.closeWorkerAfterMs)
-          ? job.closeWorkerAfterMs
-          : this.config.closeWorkerAfterMs;
-        if (Number.isFinite(closeWorkerAfterMs) && closeWorkerAfterMs > 0) {
-          debug('worker has close set', name, closeWorkerAfterMs);
-          this.closeWorkerAfterMs.set(
-            name,
-            setTimeout(() => {
-              /* istanbul ignore else */
-              if (this.workers.has(name)) {
-                debug('worker has been terminated', name);
-                this.workers.get(name).terminate();
-              }
-            }, closeWorkerAfterMs)
-          );
-        }
-
-        this.config.logger.info(
-          `${prefix} online`,
-          this.getWorkerMetadata(name)
-        );
-      });
-      this.workers.get(name).on('message', (message) => {
-        const metadata = this.getWorkerMetadata(name, { message });
-
-        if (this.config.workerMessageHandler) {
-          this.config.workerMessageHandler({
-            name,
-            ...metadata
-          });
-        } else if (message === 'done') {
-          this.config.logger.info(`${prefix} signaled completion`, metadata);
-        } else {
-          this.config.logger.info(`${prefix} sent a message`, metadata);
-        }
-
-        if (message === 'done') {
-          const worker = this.workers.get(name);
-          worker.removeAllListeners('message');
-          worker.removeAllListeners('exit');
-          worker.terminate();
-          this.workers.delete(name);
-
-          this.handleJobCompletion(name);
-
-          this.emit('worker deleted', name);
-        }
-      });
-      // NOTE: you cannot catch messageerror since it is a Node internal
-      //       (if anyone has any idea how to catch this in tests let us know)
-      /* istanbul ignore next */
-      this.workers.get(name).on('messageerror', (err) => {
-        if (this.config.errorHandler) {
-          this.config.errorHandler(err, {
-            name,
-            ...this.getWorkerMetadata(name, { err })
-          });
-        } else {
-          this.config.logger.error(
-            `${prefix} had a message error`,
-            this.getWorkerMetadata(name, { err })
-          );
-        }
-      });
-      this.workers.get(name).on('error', (err) => {
-        if (this.config.errorHandler) {
-          this.config.errorHandler(err, {
-            name,
-            ...this.getWorkerMetadata(name, { err })
-          });
-        } else {
-          this.config.logger.error(
-            `${prefix} had an error`,
-            this.getWorkerMetadata(name, { err })
-          );
-        }
-      });
-      this.workers.get(name).on('exit', (code) => {
-        const level = code === 0 ? 'info' : 'error';
-        if (level === 'error' && this.config.errorHandler) {
-          this.config.errorHandler(
-            new Error(`${prefix} exited with code ${code}`),
-            {
-              name,
-              ...this.getWorkerMetadata(name)
-            }
-          );
-        } else {
-          this.config.logger[level](
-            `${prefix} exited with code ${code}`,
-            this.getWorkerMetadata(name)
-          );
-        }
-
-        this.workers.delete(name);
-
-        this.handleJobCompletion(name);
-
-        this.emit('worker deleted', name);
-      });
+      this._enqueueJob(name, 1);
       return;
     }
 
     for (const job of this.config.jobs) {
-      this.run(job.name);
+      if (!this.workers.has(job.name) && !this.queued.has(job.name)) {
+        this.queued.add(job.name);
+        this.queue.push({ name: job.name, attempt: 1 });
+      }
     }
+
+    this._drainQueue();
+  }
+
+  _getMaxConcurrency() {
+    const value = this.config.maxConcurrency;
+    if (!value || value === Infinity) return Infinity;
+    return value;
+  }
+
+  _getRunTimeout(job) {
+    const value = firstDefined(job, RUN_TIMEOUT_PROPS);
+    if (value === undefined)
+      return firstDefined(this.config, RUN_TIMEOUT_PROPS);
+    return value;
+  }
+
+  _getMaxRetries(job) {
+    const value = firstDefined(job, RETRY_COUNT_PROPS);
+    return parseNonNegativeInteger(
+      value === undefined ? this.config.maxRetries : value,
+      `Job "${job.name}" maxRetries`
+    );
+  }
+
+  _getRetryDelay(job) {
+    let value = firstDefined(job, RETRY_DELAY_PROPS);
+    if (value === undefined) value = this.config.retryDelay;
+    if (value === false) return 0;
+    return this.parseValue(value === undefined ? 0 : value);
+  }
+
+  _enqueueJob(name, attempt) {
+    if (this.workers.has(name) || this.queued.has(name)) {
+      this.config.logger.warn(
+        new Error(`Job "${name}" is already running`),
+        this.getWorkerMetadata(name)
+      );
+      return;
+    }
+
+    this.queued.add(name);
+    this.queue.push({ name, attempt });
+    this._drainQueue();
+  }
+
+  _removeQueuedJob(name) {
+    this.queued.delete(name);
+    this.queue = this.queue.filter((entry) => entry.name !== name);
+  }
+
+  _drainQueue() {
+    if (this._draining) return;
+    const maxConcurrency = this._getMaxConcurrency();
+
+    this._draining = true;
+    try {
+      while (this.queue.length > 0 && this.workers.size < maxConcurrency) {
+        const entry = this.queue.shift();
+        this.queued.delete(entry.name);
+        if (!this._launchWorker(entry.name, entry.attempt)) break;
+      }
+    } finally {
+      this._draining = false;
+    }
+  }
+
+  _launchWorker(name, attempt) {
+    const job = this.config.jobs.find((j) => j.name === name);
+    if (!job) {
+      debug('job disappeared before launch', name);
+      return false;
+    }
+
+    const state = {
+      name,
+      attempt,
+      maxRetries: this._getMaxRetries(job),
+      timedOut: false,
+      error: null,
+      completed: false
+    };
+
+    debug('starting worker', name, attempt);
+    const object = {
+      ...this.config.worker,
+      ...job.worker,
+      workerData: {
+        job: {
+          ...job,
+          ...(job.worker ? { worker: omit(job.worker, ['env']) } : {})
+        },
+        ...(this.config.worker && this.config.worker.workerData
+          ? this.config.worker.workerData
+          : {}),
+        ...(job.worker && job.worker.workerData ? job.worker.workerData : {})
+      }
+    };
+
+    let worker;
+    try {
+      worker = this.createWorker(job.path, object);
+    } catch (err) {
+      setImmediate(() => {
+        this._finishFailure(state, err, 1);
+      });
+      return false;
+    }
+
+    this.attempts.set(name, state);
+    this.workers.set(name, worker);
+    state.worker = worker;
+    this.emit('worker created', name);
+    debug('worker started', name, attempt);
+
+    const prefix = `Worker for job "${name}"`;
+    worker.on('online', () => {
+      if (this.attempts.get(name) !== state) return;
+
+      const runTimeout = this._getRunTimeout(job);
+      if (Number.isFinite(runTimeout) && runTimeout > 0) {
+        debug('worker has close set', name, runTimeout);
+        this.closeWorkerAfterMs.set(
+          name,
+          setTimeout(() => {
+            if (
+              this.attempts.get(name) !== state ||
+              this.workers.get(name) !== worker
+            ) {
+              return;
+            }
+
+            const err = new Error(`${prefix} timed out after ${runTimeout}ms`);
+            err.name = 'TimeoutError';
+            err.code = 'ETIMEDOUT';
+            err.timeout = runTimeout;
+            state.timedOut = true;
+            state.error = err;
+            debug('worker timed out', name, attempt, runTimeout);
+
+            if (!this.config.errorHandler) {
+              this.config.logger.error(
+                err,
+                this.getWorkerMetadata(name, { err })
+              );
+            }
+            this.emit('worker timeout', name, err, this._getAttemptMeta(state));
+
+            Promise.resolve(worker.terminate()).catch((terminateError) => {
+              debug('worker terminate failed', name, terminateError);
+            });
+          }, runTimeout)
+        );
+      }
+
+      this.config.logger.info(`${prefix} online`, this.getWorkerMetadata(name));
+    });
+
+    worker.on('message', (message) => {
+      if (this.attempts.get(name) !== state) return;
+      if (message === 'done' && (state.timedOut || state.error)) return;
+
+      const metadata = this.getWorkerMetadata(name, { message });
+
+      if (this.config.workerMessageHandler) {
+        this.config.workerMessageHandler({
+          name,
+          ...metadata
+        });
+      } else if (message === 'done') {
+        this.config.logger.info(`${prefix} signaled completion`, metadata);
+      } else {
+        this.config.logger.info(`${prefix} sent a message`, metadata);
+      }
+
+      if (message === 'done') {
+        state.completed = true;
+        worker.removeAllListeners('message');
+        worker.removeAllListeners('exit');
+        this.removeSafeTimer('closeWorkerAfterMs', name);
+        Promise.resolve(worker.terminate())
+          .catch((err) => {
+            debug('worker terminate failed', name, err);
+          })
+          .then(() => {
+            this.workers.delete(name);
+            this.attempts.delete(name);
+            this._finishSuccess(state);
+            this.emit('worker deleted', name);
+            this._drainQueue();
+          });
+      }
+    });
+
+    // NOTE: you cannot catch messageerror since it is a Node internal
+    //       (if anyone has any idea how to catch this in tests let us know)
+    /* istanbul ignore next */
+    worker.on('messageerror', (err) => {
+      if (this.attempts.get(name) !== state) return;
+      state.error = err;
+      if (this.config.errorHandler) {
+        this.config.errorHandler(err, {
+          name,
+          ...this.getWorkerMetadata(name, { err })
+        });
+      } else {
+        this.config.logger.error(
+          `${prefix} had a message error`,
+          this.getWorkerMetadata(name, { err })
+        );
+      }
+    });
+
+    worker.on('error', (err) => {
+      if (this.attempts.get(name) !== state) return;
+      state.error = err;
+      if (this.config.errorHandler) {
+        this.config.errorHandler(err, {
+          name,
+          ...this.getWorkerMetadata(name, { err })
+        });
+      } else {
+        this.config.logger.error(
+          `${prefix} had an error`,
+          this.getWorkerMetadata(name, { err })
+        );
+      }
+    });
+
+    worker.on('exit', (code) => {
+      if (
+        this.attempts.get(name) !== state ||
+        this.workers.get(name) !== worker
+      ) {
+        return;
+      }
+
+      const success = code === 0 && !state.error && !state.timedOut;
+      const level = success ? 'info' : 'error';
+
+      if (level === 'error') {
+        if (this.config.errorHandler) {
+          this.config.errorHandler(
+            state.timedOut
+              ? state.error
+              : new Error(`${prefix} exited with code ${code}`),
+            {
+              name,
+              ...(state.timedOut
+                ? this.getWorkerMetadata(name, { err: state.error })
+                : this.getWorkerMetadata(name))
+            }
+          );
+        } else {
+          this.config.logger.error(
+            `${prefix} exited with code ${code}`,
+            this.getWorkerMetadata(name)
+          );
+        }
+      } else {
+        this.config.logger.info(
+          `${prefix} exited with code ${code}`,
+          this.getWorkerMetadata(name)
+        );
+      }
+
+      this.removeSafeTimer('closeWorkerAfterMs', name);
+      this.workers.delete(name);
+      this.attempts.delete(name);
+
+      if (success) {
+        state.completed = true;
+        this._finishSuccess(state);
+        this.emit('worker deleted', name);
+        this._drainQueue();
+        return;
+      }
+
+      const err =
+        state.error || new Error(`${prefix} exited with code ${code}`);
+      this._finishFailure(state, err, code);
+      this.emit('worker deleted', name);
+    });
+
+    return true;
+  }
+
+  _getAttemptMeta(state) {
+    return {
+      name: state.name,
+      attempt: state.attempt,
+      maxRetries: state.maxRetries,
+      timedOut: state.timedOut
+    };
+  }
+
+  _finishSuccess(state) {
+    const job = this.config.jobs.find((j) => j.name === state.name);
+    if (job) job.lastAttempts = state.attempt;
+    this.handleJobCompletion(state.name);
+    const meta = this._getAttemptMeta(state);
+    this.emit('job completed', state.name, meta);
+    this.emit('worker completed', state.name, meta);
+  }
+
+  _finishFailure(state, err, code) {
+    const { name, attempt, maxRetries } = state;
+    const job = this.config.jobs.find((j) => j.name === name);
+    const stopped = this.stopping.has(name);
+    const willRetry = !stopped && attempt <= maxRetries;
+    const nextAttempt = attempt + 1;
+    const retryDelay = willRetry && job ? this._getRetryDelay(job) : 0;
+    const meta = {
+      name,
+      err,
+      error: err,
+      attempt,
+      attempts: attempt,
+      maxRetries,
+      exitCode: code,
+      timedOut: state.timedOut,
+      willRetry,
+      nextAttempt: willRetry ? nextAttempt : undefined,
+      retryDelay
+    };
+
+    if (!stopped) {
+      this.lastErrors.set(name, err);
+      this.failures.set(name, meta);
+      if (job) {
+        job.lastError = err;
+        job.lastFailure = meta;
+        job.lastAttempts = attempt;
+      }
+    }
+
+    if (willRetry) {
+      debug('retrying job', name, nextAttempt, retryDelay);
+      this.emit('job retry', name, err, meta);
+      this.emit('worker retry', name, err, meta);
+      this._scheduleRetry(state, retryDelay);
+      this._drainQueue();
+      return;
+    }
+
+    if (!stopped) {
+      this.emit('job failed', name, err, meta);
+      this.emit('worker failed', name, err, meta);
+    }
+
+    this.handleJobCompletion(name);
+    this._drainQueue();
+  }
+
+  _scheduleRetry(state, retryDelay) {
+    const name = state.name;
+    this.queued.add(name);
+    this.retryTimers.set(
+      name,
+      setTimeout(() => {
+        this.retryTimers.delete(name);
+        if (this.stopping.has(name)) {
+          this.queued.delete(name);
+          return;
+        }
+
+        this.queue.push({ name, attempt: state.attempt + 1 });
+        this._drainQueue();
+      }, retryDelay)
+    );
   }
 
   async start(name) {
@@ -511,7 +855,8 @@ class Bree extends EventEmitter {
       if (
         this.timeouts.has(name) ||
         this.intervals.has(name) ||
-        this.workers.has(name)
+        this.workers.has(name) ||
+        this.queued.has(name)
       ) {
         throw new Error(`Job "${name}" is already started`);
       }
@@ -653,17 +998,23 @@ class Bree extends EventEmitter {
     if (!this._init) await this.init();
 
     if (name) {
+      this.stopping.add(name);
       this.removeSafeTimer('timeouts', name);
       this.removeSafeTimer('intervals', name);
+      this.removeSafeTimer('retryTimers', name);
+      this._removeQueuedJob(name);
 
-      if (this.workers.has(name)) {
+      const state = this.attempts.get(name);
+      if (this.workers.has(name) && (!state || !state.completed)) {
         this.workers.get(name).once('message', (message) => {
           if (message === 'cancelled') {
             this.config.logger.info(
               `Gracefully cancelled worker for job "${name}"`,
               this.getWorkerMetadata(name)
             );
-            this.workers.get(name).terminate();
+            Promise.resolve(this.workers.get(name).terminate()).catch((err) => {
+              debug('worker terminate failed', name, err);
+            });
           }
         });
         this.workers.get(name).postMessage('cancel');
@@ -671,14 +1022,22 @@ class Bree extends EventEmitter {
 
       this.removeSafeTimer('closeWorkerAfterMs', name);
 
-      return pWaitFor(() => !this.workers.has(name));
+      return pWaitFor(() => !this.workers.has(name)).then(() => {
+        this.stopping.delete(name);
+        this._removeQueuedJob(name);
+      });
     }
 
     for (const job of this.config.jobs) {
+      this.stopping.add(job.name);
       this.stop(job.name);
     }
 
-    return pWaitFor(() => this.workers.size === 0);
+    return pWaitFor(() => this.workers.size === 0).then(() => {
+      this.queue = [];
+      this.queued.clear();
+      this.stopping.clear();
+    });
   }
 
   async add(jobs) {
@@ -778,7 +1137,9 @@ class Bree extends EventEmitter {
     if (
       this.config.removeCompleted &&
       !this.timeouts.has(name) &&
-      !this.intervals.has(name)
+      !this.intervals.has(name) &&
+      !this.queued.has(name) &&
+      !this.retryTimers.has(name)
     ) {
       this.config.jobs = this.config.jobs.filter((j) => j.name !== name);
     }

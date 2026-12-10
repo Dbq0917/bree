@@ -8,6 +8,7 @@ const {
   isSANB,
   isSchedule,
   parseValue,
+  parseNonNegativeInteger,
   getJobPath
 } = require('./job-utils');
 
@@ -258,6 +259,45 @@ const validate = async (job, i, names, config) => {
             new Error(`${prefix} had an invalid ${prop} of ${job.timeout}`),
             err
           ])
+        );
+      }
+    }
+  }
+
+  for (const prop of [
+    'runTimeout',
+    'timeoutMs',
+    'executionTimeout',
+    'maxRuntime',
+    'maxRunTime',
+    'jobTimeout',
+    'retryDelay',
+    'retryInterval',
+    'retryAfter'
+  ]) {
+    if (job[prop] !== undefined) {
+      try {
+        job[prop] = parseValue(job[prop]);
+      } catch (err) {
+        errors.push(
+          combineErrors([
+            new Error(`${prefix} had an invalid ${prop} of ${job[prop]}`),
+            err
+          ])
+        );
+      }
+    }
+  }
+
+  for (const prop of ['maxRetries', 'retries', 'retryCount']) {
+    if (job[prop] !== undefined) {
+      try {
+        job[prop] = parseNonNegativeInteger(job[prop], `${prop}`);
+      } catch (err) {
+        errors.push(
+          new Error(
+            `${prefix} had an invalid ${prop} of ${job[prop]} (${err.message})`
+          )
         );
       }
     }
